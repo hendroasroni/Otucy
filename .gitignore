@@ -1,0 +1,5 @@
+video/
+output/
+__pycache__/
+*.pyc
+rolling_state.json
