@@ -2,6 +2,7 @@ import argparse
 import json
 import math
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 VIDEO_DIR = BASE_DIR / "video"
+AUDIO_DIR = BASE_DIR / "audio"
 OUTPUT_DIR = BASE_DIR / "output"
 FONTS_DIR = BASE_DIR / "fonts"
 STATE_FILE = BASE_DIR / "rolling_state.json"
@@ -19,8 +21,9 @@ LABELS_FILE = BASE_DIR / "labels.txt"
 LABELX_FILE = BASE_DIR / "labelx.txt"
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".flv", ".m4v"}
-MIN_DURATION_SEC = 20 * 60  # 20 minutes
-MAX_DURATION_SEC = 59 * 60  # 59 minutes
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".aac", ".m4a", ".flac", ".ogg", ".opus"}
+MIN_DURATION_SEC = 10 * 60  # 10 minutes
+MAX_DURATION_SEC = 15 * 60  # 15 minutes
 FADE_DURATION_SEC = 3.0
 INTRO_DURATION_SEC = 9.6
 OUTRO_DURATION_SEC = 12.6
@@ -152,14 +155,49 @@ def pick_rolling_timer_layout(state_file: Path) -> tuple[int, str]:
     return next_idx, TIMER_LAYOUT_MODES[next_idx]
 
 
+def get_audio_files(audio_dir: Path) -> list[Path]:
+    """Return sorted list of supported audio files in audio_dir."""
+    if not audio_dir.exists():
+        return []
+    files = [
+        p for p in audio_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS
+    ]
+    return sorted(files, key=lambda p: p.name.lower())
+
+
+def pick_rolling_audios(audios: list[Path], state_file: Path, count: int = 3) -> tuple[int, list[Path]]:
+    """Pick `count` audio files in rolling round-robin order based on saved state."""
+    if not audios:
+        return -1, []
+    last_idx = -1
+    if state_file.exists():
+        try:
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+            val = data.get("last_audio_index")
+            if isinstance(val, int):
+                last_idx = val
+        except (json.JSONDecodeError, OSError):
+            last_idx = -1
+
+    picked: list[Path] = []
+    idx = last_idx
+    take = min(count, len(audios))
+    for _ in range(take):
+        idx = (idx + 1) % len(audios)
+        picked.append(audios[idx])
+    return idx, picked
+
+
 def save_rolling_state(
     state_file: Path,
     video_name: str,
     closing_index: int | None = None,
     layout_index: int | None = None,
     timer_layout_index: int | None = None,
+    audio_index: int | None = None,
 ) -> None:
-    """Persist the last processed video name, closing index, and layout indices."""
+    """Persist the last processed video name, closing index, audio index, and layout indices."""
     payload: dict[str, object] = {
         "last_video": video_name,
         "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -170,6 +208,8 @@ def save_rolling_state(
         payload["last_layout_index"] = layout_index
     if timer_layout_index is not None:
         payload["last_timer_layout_index"] = timer_layout_index
+    if audio_index is not None:
+        payload["last_audio_index"] = audio_index
     state_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
@@ -411,7 +451,7 @@ def run_hybrid_loop(
 
 
 def resolve_font_option() -> str:
-    """Resolve custom font from fonts/ folder first, then Windows system fonts."""
+    """Resolve custom font from fonts/ folder first, then Windows/Linux system fonts."""
     custom_fonts = []
     if FONTS_DIR.exists():
         custom_fonts = sorted(
@@ -424,6 +464,10 @@ def resolve_font_option() -> str:
         Path("C:/Windows/Fonts/consolab.ttf"),
         Path("C:/Windows/Fonts/consola.ttf"),
         Path("C:/Windows/Fonts/arial.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoMono-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
     ]
     font_file = next((p for p in font_candidates if p.exists()), None)
     if font_file is None:
@@ -434,7 +478,13 @@ def resolve_font_option() -> str:
 
 def resolve_title_font_option() -> str:
     """Resolve serif/display font for the opening title, falling back to default font."""
-    for p in (Path("C:/Windows/Fonts/georgiab.ttf"), Path("C:/Windows/Fonts/timesbd.ttf")):
+    for p in (
+        Path("C:/Windows/Fonts/georgiab.ttf"),
+        Path("C:/Windows/Fonts/timesbd.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"),
+    ):
         if p.exists():
             escaped = p.as_posix().replace(":", "\\:")
             return f"fontfile='{escaped}':"
@@ -443,7 +493,14 @@ def resolve_title_font_option() -> str:
 
 def resolve_sans_font_option() -> str:
     """Resolve clean sans-serif font for labels, falling back to default font."""
-    for p in (Path("C:/Windows/Fonts/segoeui.ttf"), Path("C:/Windows/Fonts/arial.ttf")):
+    for p in (
+        Path("C:/Windows/Fonts/segoeui.ttf"),
+        Path("C:/Windows/Fonts/arial.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+    ):
         if p.exists():
             escaped = p.as_posix().replace(":", "\\:")
             return f"fontfile='{escaped}':"
@@ -748,6 +805,54 @@ def _append_encode_flags(cmd: list[str], info: VideoInfo, encoder: EncoderConfig
         cmd.append("-an")
 
 
+def build_rolling_audio_master(
+    audio_tracks: list[Path],
+    target_duration: float,
+    out_wav: Path,
+    sr: str = "44100",
+    ch_layout: str = "stereo",
+) -> None:
+    """Crossfade & loudness-normalize rolling audio tracks and loop to exact target_duration."""
+    playlist_wav = out_wav.parent / "playlist_raw.wav"
+    cmd_mix = ["ffmpeg", "-y"]
+    for track in audio_tracks:
+        cmd_mix.extend(["-i", str(track)])
+
+    fc: list[str] = []
+    for idx in range(len(audio_tracks)):
+        fc.append(
+            f"[{idx}:a]aformat=sample_fmts=fltp:sample_rates={sr}:channel_layouts={ch_layout},"
+            f"asetpts=PTS-STARTPTS[a{idx}]"
+        )
+
+    if len(audio_tracks) == 1:
+        fc.append("[a0]loudnorm=I=-16:TP=-1.5:LRA=11[anorm]")
+    else:
+        prev = "[a0]"
+        for idx in range(1, len(audio_tracks)):
+            nxt = f"[ax{idx}]" if idx < len(audio_tracks) - 1 else "[amixed]"
+            fc.append(f"{prev}[a{idx}]acrossfade=d=3.0:c1=tri:c2=tri{nxt}")
+            prev = nxt
+        fc.append("[amixed]loudnorm=I=-16:TP=-1.5:LRA=11[anorm]")
+
+    cmd_mix.extend([
+        "-filter_complex", ";".join(fc),
+        "-map", "[anorm]", "-ar", sr, "-c:a", "pcm_s16le", str(playlist_wav),
+    ])
+    subprocess.run(cmd_mix, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-stream_loop", "-1", "-i", str(playlist_wav),
+            "-af", f"atrim=0:{target_duration:.3f},asetpts=PTS-STARTPTS",
+            "-c:a", "pcm_s16le", str(out_wav),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def _run_fast_three_part_loop(
     input_path: Path,
     output_path: Path,
@@ -761,6 +866,7 @@ def _run_fast_three_part_loop(
     closing_pair: tuple[str, str],
     layout: str,
     timer_layout: str = "dual_corner",
+    audio_tracks: list[Path] | None = None,
 ) -> None:
     """Render opening, main loop (no xfade overhead), and closing separately, then concat -c copy."""
     head_main = 3.6
@@ -819,6 +925,14 @@ def _run_fast_three_part_loop(
         p_close = tmp / "03_closing.mp4"
         concat_list = tmp / "concat.txt"
 
+        tracks = [t for t in (audio_tracks or []) if t.exists()]
+        master_audio: Path | None = None
+        if tracks:
+            master_audio = tmp / "master_audio.wav"
+            print(f"[INFO] Menyiapkan 3 audio rolling ({len(tracks)} track) + acrossfade & normalisasi...")
+            build_rolling_audio_master(tracks, loop_duration, master_audio, sr=sr, ch_layout=ch_layout)
+        has_any_audio = info.has_audio or master_audio is not None
+
         # 1. Opening + first 3.5s of main
         open_seg_dur = INTRO_OFFSET_SEC + head_main
         fc_open = [
@@ -835,14 +949,22 @@ def _run_fast_three_part_loop(
             "-stream_loop", "-1", "-t", f"{INTRO_DURATION_SEC:.3f}", "-i", str(input_path),
             "-stream_loop", str(max(0, plays - 1)), "-t", f"{head_main:.3f}", "-i", str(input_path),
         ]
-        if info.has_audio:
+        if master_audio is not None:
+            cmd_open.extend(["-i", str(master_audio)])
+        if has_any_audio:
+            src_audio_expr = (
+                f"[2:a]atrim=start=0:duration={head_main:.3f},asetpts=PTS-STARTPTS[a_head_src]"
+                if master_audio is not None
+                else "[1:a]anull[a_head_src]"
+            )
             fc_open.extend([
                 (
                     f"anoisesrc=r={sr}:color=pink:amplitude=0.18:d={INTRO_DURATION_SEC},"
                     f"aformat=channel_layouts={ch_layout},highpass=f=120,lowpass=f=750,"
                     f"tremolo=f=0.22:d=0.45,afade=t=in:st=0:d=1.8[wind_in]"
                 ),
-                f"[wind_in][1:a]acrossfade=d={XFADE_DURATION_SEC}[aout]",
+                src_audio_expr,
+                f"[wind_in][a_head_src]acrossfade=d={XFADE_DURATION_SEC}[aout]",
             ])
             cmd_open.extend(["-filter_complex", ";".join(fc_open), "-map", "[vout]", "-map", "[aout]"])
         else:
@@ -863,8 +985,13 @@ def _run_fast_three_part_loop(
             "ffmpeg", "-y",
             "-stream_loop", str(max(0, plays - 1)), "-i", str(input_path),
         ]
-        if info.has_audio:
-            fc_main.append(f"[0:a]atrim=start={head_mod:.3f}:duration={mid_dur:.3f},asetpts=PTS-STARTPTS[aout]")
+        if master_audio is not None:
+            cmd_main.extend(["-i", str(master_audio)])
+        if has_any_audio:
+            if master_audio is not None:
+                fc_main.append(f"[1:a]atrim=start={head_main:.3f}:duration={mid_dur:.3f},asetpts=PTS-STARTPTS[aout]")
+            else:
+                fc_main.append(f"[0:a]atrim=start={head_mod:.3f}:duration={mid_dur:.3f},asetpts=PTS-STARTPTS[aout]")
             cmd_main.extend(["-filter_complex", ";".join(fc_main), "-map", "[vout]", "-map", "[aout]"])
         else:
             cmd_main.extend(["-filter_complex", ";".join(fc_main), "-map", "[vout]"])
@@ -894,10 +1021,17 @@ def _run_fast_three_part_loop(
             "-stream_loop", "1", "-i", str(input_path),
             "-stream_loop", "-1", "-t", f"{OUTRO_DURATION_SEC:.3f}", "-i", str(input_path),
         ]
-        if info.has_audio:
+        if master_audio is not None:
+            cmd_close.extend(["-i", str(master_audio)])
+        if has_any_audio:
             fade_dur = max(0.5, tail_main - 0.2)
+            audio_trim = (
+                f"[2:a]atrim=start={tail_ss:.3f}:duration={tail_main:.3f},asetpts=PTS-STARTPTS,"
+                if master_audio is not None
+                else f"[0:a]atrim=start={tail_mod:.3f}:duration={tail_main:.3f},asetpts=PTS-STARTPTS,"
+            )
             fc_close.append(
-                f"[0:a]atrim=start={tail_mod:.3f}:duration={tail_main:.3f},asetpts=PTS-STARTPTS,"
+                f"{audio_trim}"
                 f"afade=t=out:st=0.200:d={fade_dur:.3f}:curve=hsin,"
                 f"apad=whole_dur={close_total:.3f}[aout]"
             )
@@ -935,6 +1069,7 @@ def run_full_loop(
     closing_pair: tuple[str, str] | None = None,
     layout: str = "centered",
     timer_layout: str = "dual_corner",
+    audio_tracks: list[Path] | None = None,
 ) -> None:
     """Render video using fast 3-part pipeline (or single-pass fallback for very short clips)."""
     labels_list = [l.strip() for l in (timer_labels or []) if l.strip()]
@@ -953,6 +1088,7 @@ def run_full_loop(
             closing_pair=pair,
             layout=layout,
             timer_layout=timer_layout,
+            audio_tracks=audio_tracks,
         )
         return
 
@@ -1095,6 +1231,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Gunakan timer countdown MM:SS (default: count-up dari 00:00).",
     )
+    parser.add_argument("--input", dest="input_path", type=Path, default=None, help="Path video sumber langsung.")
+    parser.add_argument("--output", dest="output_path", type=Path, default=None, help="Path file output langsung.")
+    parser.add_argument("--target-minutes", dest="target_minutes", type=float, default=None, help="Target durasi loop (menit).")
+    parser.add_argument("--labels", dest="labels_raw", type=str, default=None, help="3 label dipisah '|'.")
+    parser.add_argument("--layout", dest="layout", choices=["auto", "centered", "asymmetric"], default="auto")
+    parser.add_argument(
+        "--timer-layout",
+        dest="timer_layout",
+        choices=["auto", "dual_corner", "editorial_stack", "center_footer"],
+        default="auto",
+    )
+    parser.add_argument("--closing-title", dest="closing_title", type=str, default=None)
+    parser.add_argument("--closing-subtitle", dest="closing_subtitle", type=str, default=None)
+    parser.add_argument("--preset", dest="preset", type=str, default=None, help="Override preset libx264 (mis. veryfast).")
     return parser.parse_args(argv)
 
 
@@ -1110,21 +1260,58 @@ def format_elapsed(seconds: float) -> str:
     return f"{secs:.2f} detik"
 
 
+def sanitize_filename_part(text: str) -> str:
+    """Strip Windows-invalid filename characters and normalize whitespace."""
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned or "default"
+
+
+def build_output_path(
+    output_dir: Path,
+    source_stem: str,
+    labels: list[str],
+    now: datetime | None = None,
+) -> Path:
+    """Build unique output path: <source>_<first_label>_<ddmmyyyy>[_N].mp4."""
+    current = now or datetime.now()
+    date_str = current.strftime("%d%m%Y")
+    first_label = labels[0] if labels else "default"
+    safe_source = sanitize_filename_part(source_stem)
+    safe_label = sanitize_filename_part(first_label)
+    base_name = f"{safe_source}_{safe_label}_{date_str}"
+
+    candidate = output_dir / f"{base_name}.mp4"
+    counter = 2
+    while candidate.exists():
+        candidate = output_dir / f"{base_name}_{counter}.mp4"
+        counter += 1
+    return candidate
+
+
 def main() -> int:
     task_start = time.perf_counter()
     args = parse_args()
     timer_mode = "countdown" if args.countdown else "countup"
+    direct_mode = args.input_path is not None
 
-    VIDEO_DIR.mkdir(parents=True, exist_ok=True)
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    if direct_mode:
+        selected_video = args.input_path.resolve()
+        if not selected_video.exists():
+            print(f"[ERROR] File input tidak ditemukan: {selected_video}")
+            return 1
+        print(f"[INFO] Video input langsung: {selected_video.name}")
+    else:
+        VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    videos = get_video_files(VIDEO_DIR)
-    if not videos:
-        print(f"[ERROR] Tidak ada file video di folder: {VIDEO_DIR}")
-        return 1
+        videos = get_video_files(VIDEO_DIR)
+        if not videos:
+            print(f"[ERROR] Tidak ada file video di folder: {VIDEO_DIR}")
+            return 1
 
-    selected_video = pick_rolling_video(videos, STATE_FILE)
-    print(f"[INFO] Video terpilih (rolling): {selected_video.name}")
+        selected_video = pick_rolling_video(videos, STATE_FILE)
+        print(f"[INFO] Video terpilih (rolling): {selected_video.name}")
 
     try:
         info = probe_video(selected_video)
@@ -1132,26 +1319,62 @@ def main() -> int:
         print(f"[ERROR] Gagal membaca metadata video '{selected_video.name}': {exc}")
         return 1
 
-    plays, loop_duration, _ = compute_loop_plan(info.duration)
+    if args.target_minutes is not None and args.target_minutes > 0:
+        plays = max(1, round((args.target_minutes * 60.0) / info.duration))
+        loop_duration = plays * info.duration
+    else:
+        plays, loop_duration, _ = compute_loop_plan(info.duration)
+
     total_duration = loop_duration + INTRO_OFFSET_SEC + OUTRO_DURATION_SEC - XFADE_DURATION_SEC
     duration_min = total_duration / 60.0
 
     encoder = detect_best_encoder(info.video_codec)
+    if args.preset and encoder.name == "libx264":
+        extra = list(encoder.extra_args)
+        if "-preset" in extra:
+            idx = extra.index("-preset")
+            if idx + 1 < len(extra):
+                extra[idx + 1] = args.preset
+        else:
+            extra = ["-preset", args.preset, *extra]
+        encoder = EncoderConfig(encoder.name, encoder.label, extra, encoder.pix_fmt)
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    timer_tag = "_cd" if args.countdown else "_cu"
-    output_name = f"{selected_video.stem}_loop_{int(round(duration_min))}m{timer_tag}_{timestamp}.mp4"
-    output_path = OUTPUT_DIR / output_name
+    if args.labels_raw is not None:
+        labels_from_file = [p.strip() for p in args.labels_raw.split("|") if p.strip()][:3]
+        label_source_file, raw_labelx_line = None, None
+    else:
+        labels_from_file, label_source_file, raw_labelx_line = peek_label_batch(LABELX_FILE, LABELS_FILE)
 
-    labels_from_file, label_source_file, raw_labelx_line = peek_label_batch(LABELX_FILE, LABELS_FILE)
+    if args.output_path is not None:
+        output_path = args.output_path.resolve()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        output_path = build_output_path(OUTPUT_DIR, selected_video.stem, labels_from_file)
+
     closing_idx, closing_pair = pick_rolling_closing(STATE_FILE)
+    if args.closing_title or args.closing_subtitle:
+        closing_pair = (
+            args.closing_title or closing_pair[0],
+            args.closing_subtitle or closing_pair[1],
+        )
+
     layout_idx, layout_mode = pick_rolling_layout(STATE_FILE)
+    if args.layout != "auto":
+        layout_mode = args.layout
+
     timer_layout_idx, timer_layout_mode = pick_rolling_timer_layout(STATE_FILE)
+    if args.timer_layout != "auto":
+        timer_layout_mode = args.timer_layout
+
+    audio_files = [] if direct_mode else get_audio_files(AUDIO_DIR)
+    audio_idx, selected_audios = pick_rolling_audios(audio_files, STATE_FILE, count=3)
 
     label_src_name = label_source_file.name if label_source_file else "default"
     print(f"[INFO] Codec sumber  : {info.video_codec} ({info.r_frame_rate} fps)")
     print(f"[INFO] Encoder aktif : {encoder.label} [{encoder.name}]")
     print(f"[INFO] Durasi sumber : {info.duration:.2f} detik")
+    if selected_audios:
+        print(f"[INFO] Audio (3x)    : {', '.join(a.name for a in selected_audios)}")
     print(f"[INFO] Opening       : {INTRO_DURATION_SEC:.1f}s (soft wind + crossfade {XFADE_DURATION_SEC:.1f}s)")
     print(f"[INFO] Closing       : {OUTRO_DURATION_SEC:.1f}s ({closing_pair[0]})")
     print(f"[INFO] Layout        : {layout_mode} | Timer layout: {timer_layout_mode}")
@@ -1176,6 +1399,7 @@ def main() -> int:
             closing_pair=closing_pair,
             layout=layout_mode,
             timer_layout=timer_layout_mode,
+            audio_tracks=selected_audios or None,
         )
     except subprocess.CalledProcessError as exc:
         print(f"[ERROR] FFmpeg gagal dengan exit code {exc.returncode}")
@@ -1186,13 +1410,15 @@ def main() -> int:
     speed_x = total_duration / encode_elapsed if encode_elapsed > 0 else 0.0
     size_mb = output_path.stat().st_size / (1024 * 1024) if output_path.exists() else 0.0
 
-    save_rolling_state(
-        STATE_FILE,
-        selected_video.name,
-        closing_index=closing_idx,
-        layout_index=layout_idx,
-        timer_layout_index=timer_layout_idx,
-    )
+    if not direct_mode:
+        save_rolling_state(
+            STATE_FILE,
+            selected_video.name,
+            closing_index=closing_idx,
+            layout_index=layout_idx,
+            timer_layout_index=timer_layout_idx,
+            audio_index=audio_idx if selected_audios else None,
+        )
     if label_source_file == LABELX_FILE and raw_labelx_line:
         consume_labels(LABELX_FILE, [raw_labelx_line])
     elif label_source_file == LABELS_FILE and labels_from_file:

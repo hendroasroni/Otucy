@@ -1,4 +1,6 @@
 video/
+audio/
+images/
 output/
 __pycache__/
 *.pyc

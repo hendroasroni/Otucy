@@ -56,4 +56,4 @@ python stream_loop.py --countdown
 ```
 
 Hasil video akan tersimpan di folder `output/` dengan format nama:
-`<nama_video>_loop_<durasi>m_<cu|cd>_<timestamp>.mp4`.
+`<nama_video>_<label_pertama>_<ddmmyyyy>.mp4` (ditambah `_2`, `_3`, dst. jika sudah ada file dengan nama sama pada hari tersebut).
